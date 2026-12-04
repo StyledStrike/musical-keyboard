@@ -153,7 +153,7 @@ end
 
 function WebAudio:OnInitialized()
     self.isLoaded = true
-    self.lastMasterVolume = 0
+    self.lastMasterVolume = nil -- Force the first volume update, including when muted.
 
     Print( "WebAudio is ready." )
 
