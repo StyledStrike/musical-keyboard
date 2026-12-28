@@ -77,6 +77,8 @@ local GetPorts = midi.GetPorts
 
 local MIDI = MKeyboard.MIDI or {}
 MIDI.channelState = {}
+MIDI.pedalState = {} -- Is the sustain pedal down? (Per channel)
+MIDI.sustainedNotes = {} -- Released notes the pedal is still holding, oldest first
 MKeyboard.MIDI = MIDI
 
 function MIDI.GetDevices()
@@ -98,6 +100,8 @@ function MIDI:Close()
     --self.selectedPort = nil
 
     table.Empty( self.channelState )
+    table.Empty( self.pedalState )
+    self:ReleaseSustainedNotes()
 
     if midi.IsOpened() then
         midi.Close()
@@ -153,6 +157,53 @@ function MIDI:CheckDevices()
 end
 
 local channelState = MIDI.channelState
+local pedalState = MIDI.pedalState
+local sustainedNotes = MIDI.sustainedNotes
+
+local SUSTAIN_CONTROLLER = 64
+local SUSTAIN_THRESHOLD = 64
+
+-- Leave some room for new notes, since they are
+-- ignored once `MAX_EMITTER_SOURCES` is reached.
+local MAX_SUSTAINED_NOTES = MKeyboard.MAX_EMITTER_SOURCES - 10
+
+--- Stop the notes being held by the sustain pedal.
+--- If `channel` is `nil`, stop them on all channels.
+function MIDI:ReleaseSustainedNotes( channel )
+    local frame = MKeyboard.frame
+
+    for i = #sustainedNotes, 1, -1 do
+        local sustained = sustainedNotes[i]
+
+        if not channel or sustained.channel == channel then
+            table.remove( sustainedNotes, i )
+
+            if IsValid( frame ) then
+                frame:ReleaseNote( sustained.channel, sustained.note )
+            end
+        end
+    end
+end
+
+local function RemoveSustainedNote( channel, note )
+    for i, sustained in ipairs( sustainedNotes ) do
+        if sustained.channel == channel and sustained.note == note then
+            table.remove( sustainedNotes, i )
+            return
+        end
+    end
+end
+
+local function SustainNote( frame, channel, note )
+    RemoveSustainedNote( channel, note )
+
+    if #sustainedNotes >= MAX_SUSTAINED_NOTES then
+        local oldest = table.remove( sustainedNotes, 1 )
+        frame:ReleaseNote( oldest.channel, oldest.note )
+    end
+
+    sustainedNotes[#sustainedNotes + 1] = { channel = channel, note = note }
+end
 
 hook.Add( "MIDI", "MKeyboard.CaptureMIDIEvents", function( _, code, p1, p2 )
     if not code then return end
@@ -177,6 +228,7 @@ hook.Add( "MIDI", "MKeyboard.CaptureMIDIEvents", function( _, code, p1, p2 )
         local velocity = math.floor( p2 )
 
         channelState[channel] = note
+        RemoveSustainedNote( channel, note )
         frame:PressNote( channel, note, velocity, instrumentIndex, true )
 
     elseif cmd == "NOTE_OFF" then
@@ -184,6 +236,21 @@ hook.Add( "MIDI", "MKeyboard.CaptureMIDIEvents", function( _, code, p1, p2 )
         local note = p1 + Config.midiTranspose
 
         channelState[channel] = nil
-        frame:ReleaseNote( channel, note )
+
+        if pedalState[channel] then
+            SustainNote( frame, channel, note )
+        else
+            frame:ReleaseNote( channel, note )
+        end
+
+    elseif cmd == "CONTINUOUS_CONTROLLER" and p1 == SUSTAIN_CONTROLLER then
+        local channel = midi.GetCommandChannel( code )
+        local isDown = p2 >= SUSTAIN_THRESHOLD
+
+        pedalState[channel] = isDown
+
+        if not isDown then
+            MIDI:ReleaseSustainedNotes( channel )
+        end
     end
 end )
